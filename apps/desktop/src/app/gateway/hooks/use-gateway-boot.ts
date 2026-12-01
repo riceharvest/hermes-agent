@@ -8,7 +8,7 @@ import {
   LOCAL_CONNECTION_ID,
   reconnectBackoffDelayMs
 } from '@hermes/shared'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { canonicalOwnerProfile } from '@/api/canonical-protocol'
 import { createGatewayEventDedupe } from '@/app/gateway/gateway-event-dedupe'
@@ -26,13 +26,19 @@ import {
 import { resolveDesktopGatewayWsUrl } from '@/lib/gateway-ws-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { browserLaunchProfile } from '@/lib/platform'
-import { BACKEND_BOOT_WAIT_TIMEOUT_MS, RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
+import {
+  BACKEND_BOOT_WAIT_TIMEOUT_MS,
+  RECONNECT_ATTEMPT_TIMEOUT_MS,
+  withPausableTimeout,
+  withTimeout
+} from '@/lib/with-timeout'
 import {
   $desktopBoot,
   applyDesktopBootProgress,
   applyDesktopUpdateHold,
   completeDesktopBoot,
   failDesktopBoot,
+  registerBootRetry,
   resumeDesktopBootForRetry,
   setDesktopBootStep
 } from '@/store/boot'
@@ -119,6 +125,7 @@ import { notifyPrimaryReauth } from './primary-reauth-notice'
 import { useConnectionsRegistry } from './use-connections-registry'
 import { useDefaultProfilePreference } from './use-default-profile-preference'
 import { useLauncherTransitions } from './use-launcher-transitions'
+import { type BootStage, decideBootRetry, mintBootGatewayWsUrl } from './webapp-boot-mint-retry'
 
 // After the reconnect loop has been failing for this long, raise a NON-blocking
 // warning toast. Full-screen BootFailureOverlay used to lock the user out of
@@ -384,8 +391,13 @@ export function useGatewayBoot({
   // One presence reporter per window, beside the connection it reports on; it never renders.
   useEffect(() => startPresenceReporter(), [])
 
+  const [bootNonce, setBootNonce] = useState(0)
+
+  useEffect(() => registerBootRetry(() => setBootNonce(n => n + 1)), [])
+
   useEffect(() => {
     let cancelled = false
+    const bootAbort = new AbortController()
     const desktop = window.hermesDesktop
 
     // Window-state IPC (fullscreen / traffic-light position) that lands while
@@ -514,6 +526,7 @@ export function useGatewayBoot({
 
     // Bounded automatic boot retry for transient REMOTE failures (#82679).
     let bootRetryAttempt = 0
+    let bootAttemptStartedAt: number | null = null
     let bootRetryTimer: ReturnType<typeof setTimeout> | null = null
 
     const clearBootRetryTimer = () => {
@@ -1009,6 +1022,7 @@ export function useGatewayBoot({
         clearLivenessReprobeTimer()
         livenessProbeFailures = 0
         bootRetryAttempt = 0
+        bootAttemptStartedAt = null
         resetReconnectBackoff()
         reauthNotified = false
         primaryReauthError = null
@@ -1189,6 +1203,10 @@ export function useGatewayBoot({
         }
       })
       .catch(() => undefined)
+
+    if (bootNonce > 0) {
+      resumeDesktopBootForRetry(translateNow('boot.steps.retryingRemoteBackend'))
+    }
 
     setDesktopBootStep({
       phase: 'renderer.boot',
@@ -1660,10 +1678,12 @@ export function useGatewayBoot({
 
     async function boot() {
       const selectionRevision = currentProfileSelectionRevision()
+      bootAttemptStartedAt ??= Date.now()
+      let bootConnection: HermesConnection | null = null
       // Where this boot attempt got to — a historical fact, not a late read of
       // gateway.connectionState. A socket can close after a successful dial;
       // later initialization errors must not be reclassified as boot dials.
-      let stage: 'resolving' | 'minting' | 'dialing' | 'connected' = 'resolving'
+      let stage: BootStage = 'resolving'
 
       try {
         // A profile-pinned helper window (the HUD) dials its target profile's
@@ -1673,16 +1693,21 @@ export function useGatewayBoot({
         // round-trip must not hang "Starting Hermes…" forever. Initial boot
         // rides out a full backend cold spawn, so it gets the shared 45s
         // backend-boot budget, not the 20s reconnect budget.
-        const conn = await withTimeout(
+        const conn = await withPausableTimeout(
           getWindowBackend(true),
           BACKEND_BOOT_WAIT_TIMEOUT_MS,
-          'Timed out connecting to Hermes backend'
+          'Timed out connecting to Hermes backend',
+          onChange => $desktopBoot.subscribe(onChange),
+          () => $desktopBoot.get().phase === 'backend.default-plugins',
+          undefined,
+          bootAbort.signal
         )
 
         if (cancelled) {
           return
         }
 
+        bootConnection = conn
         stage = 'minting'
 
         setDesktopBootStep({
@@ -1729,11 +1754,7 @@ export function useGatewayBoot({
         // connecting with a dead ticket. Auth rejection asks for sign-in. This
         // await is bounded like the reconnect path (#93454) so a wedged mint
         // reaches the recovery affordance instead of hanging "Starting Hermes…".
-        const wsUrl = await withTimeout(
-          resolveDesktopGatewayWsUrl(desktop, conn),
-          RECONNECT_ATTEMPT_TIMEOUT_MS,
-          'Timed out minting the gateway WebSocket URL'
-        )
+        const wsUrl = await mintBootGatewayWsUrl(desktop, conn, bootAbort.signal)
 
         // Only a valid WebSocket dial against a remote descriptor counts as a
         // transient renderer-side failure; URL and capability failures stay
@@ -1820,6 +1841,7 @@ export function useGatewayBoot({
         completeDesktopBoot()
         bootCompleted = true
         bootRetryAttempt = 0
+        bootAttemptStartedAt = null
         // A Docker/SSH terminal backend that fails its probe means shell
         // commands silently cannot run — say so once, with a way out. Cold
         // launch is the common path, so it must warn too, not only softSwitch.
@@ -1834,11 +1856,19 @@ export function useGatewayBoot({
           // stale `backend.ready / retryable:false` snapshot, so a remote dial
           // that never became usable is retryable on its own. Anything after a
           // successful dial keeps the terminal recovery surface.
-          const canRetry = bootRetryAttempt < BOOT_RETRY_MAX_ATTEMPTS
-          const retryable = canRetry && (stage === 'dialing' || (await bootFailureIsRetryable()))
+          const decision = await decideBootRetry({
+            attempt: bootRetryAttempt,
+            bootFailureIsRetryable,
+            connection: bootConnection,
+            defaultBaseDelayMs: BOOT_RETRY_BASE_DELAY_MS,
+            error: err,
+            maxAttempts: BOOT_RETRY_MAX_ATTEMPTS,
+            signal: bootAbort.signal,
+            stage,
+            startedAt: bootAttemptStartedAt
+          })
 
-          if (retryable && !cancelled) {
-            const delay = reconnectBackoffDelayMs(bootRetryAttempt, { baseDelayMs: BOOT_RETRY_BASE_DELAY_MS })
+          if (decision.retry && !cancelled) {
             bootRetryAttempt += 1
             bootFailed = false
             resumeDesktopBootForRetry(translateNow('boot.steps.retryingRemoteBackend'))
@@ -1846,7 +1876,7 @@ export function useGatewayBoot({
             bootRetryTimer = setTimeout(() => {
               bootRetryTimer = null
               void boot()
-            }, delay)
+            }, decision.delayMs)
 
             return
           }
@@ -1905,6 +1935,7 @@ export function useGatewayBoot({
 
     return () => {
       cancelled = true
+      bootAbort.abort()
       offSwitchLifecycle()
       endGatewaySwitch()
       clearReconnectTimer()
@@ -1959,5 +1990,5 @@ export function useGatewayBoot({
       setPrimaryGateway(null)
       $gateway.set(null)
     }
-  }, [])
+  }, [bootNonce])
 }

@@ -18,6 +18,10 @@ from agent.pet import render as pet_render
 from hermes_cli.banner import _format_context_length
 from typing import Any, Dict, Optional
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 _SB = "class:status-bar"
 _DIM = "class:status-bar-dim"
 _STRONG = "class:status-bar-strong"
@@ -71,6 +75,55 @@ class CLIStatusBarMixin:
         """Higher is better (opposite of context %)."""
         return _threshold_style(cache_pct, ((70, "good"), (40, "warn")), "bad")
 
+    def _cache_segments(self, snapshot: dict, precision: int) -> list[tuple[str, str, str]]:
+        """``(field, style, text)`` for the cache hit rate and the prompt cache's live/cold state, each when known."""
+        segments = []
+        if cache := self._cache_hit_rate(snapshot, precision=precision):
+            segments.append(("cache_hit", self._cache_hit_rate_style(cache[0]), cache[1]))
+        if state := self._prompt_cache_state(snapshot):
+            segments.append(("cache_state", *state))
+        return segments
+
+    def _prompt_cache_state(self, snapshot: dict) -> tuple[str, str] | None:
+        """``(style, "● live 4m")`` before the gateway's prompt cache goes cold, ``"○ cold"`` after; None
+        while unknown. The idle bar repaints only on input, so a live state arms the repaint its next
+        change needs (the minute ticking down, then the flip to cold)."""
+        from agent.prompt_cache_clock import prompt_cache_time_left
+
+        warm_until = snapshot.get("prompt_cache_warm_until")
+        if not isinstance(warm_until, (int, float)) or isinstance(warm_until, bool):
+            return None
+        now = time.time()
+        if now < warm_until:
+            remaining = warm_until - now
+            # The label changes as each whole minute left runs out, the last one at the deadline.
+            self._arm_cache_repaint(float(warm_until) - 60 * (int(remaining) // 60))
+            live = f"{t('cli.status_bar.cache_live')} {prompt_cache_time_left(warm_until, now=now)}"
+            return "class:status-bar-good", live
+        return "class:status-bar-warn", t("cli.status_bar.cache_cold")
+
+    def _status_bar_cache_warm_until(self, agent) -> float | None:
+        """The agent's prompt-cache end; before a resumed session's first turn builds one, the end its
+        attach snapshot carried, so reopening an old session says live or cold before you send."""
+        if agent is not None:
+            return getattr(agent, "prompt_cache_warm_until", None)
+        reader = getattr(getattr(self, "_session_db", None), "snapshot_cache_warm_until", None)
+        warm_until = reader(getattr(self, "session_id", None)) if callable(reader) else None
+        return float(warm_until) if isinstance(warm_until, (int, float)) and not isinstance(warm_until, bool) else None
+
+    def _arm_cache_repaint(self, repaint_at: float) -> None:
+        """One repaint just past ``repaint_at``; that repaint reads the deadline again (a keep-alive may have
+        moved it) and re-arms. A new time replaces the pending timer: one sleeping thread at most."""
+        app = getattr(self, "_app", None)
+        if app is None or getattr(self, "_cache_repaint_at", None) == repaint_at:
+            return
+        self._cache_repaint_at = repaint_at
+        if (pending := getattr(self, "_cache_repaint_timer", None)) is not None:
+            pending.cancel()
+        timer = self._cache_repaint_timer = threading.Timer(max(0.0, repaint_at - time.time()) + 0.5, app.invalidate)
+        timer.daemon = True
+        timer.start()
+
     @staticmethod
     def _battery_status_style(category: str) -> str:
         return {
@@ -100,7 +153,7 @@ class CLIStatusBarMixin:
             return ""
 
     def _handle_battery_command(self, cmd_original: str) -> None:
-        """``/battery`` toggles, ``/battery on|off`` sets, ``/battery status`` reports the
+        """``/statusbar battery`` toggles, ``/statusbar battery on|off`` sets, ``/statusbar battery status`` reports the
         setting plus a live reading. Persisted to ``display.battery``."""
         from cli import save_config_value
         parts = (cmd_original or "").split()
@@ -219,6 +272,7 @@ class CLIStatusBarMixin:
                 prompt_start, getattr(self, "_prompt_duration", 0.0), live=turn_live),
             "idle_since": self._format_idle_since(
                 getattr(self, "_last_turn_finished_at", None), turn_live=turn_live),
+            "prompt_cache_warm_until": self._status_bar_cache_warm_until(agent),
             "context_tokens": 0,
             "context_length": None,
             "context_percent": None,
@@ -229,7 +283,7 @@ class CLIStatusBarMixin:
             "active_background_subagents": 0,
             "battery_label": "",
             "battery_category": "dim",
-            "focus_label": "",  # /focus badge: the reduced-output mode is never invisible.
+            "focus_label": "",  # /verbose focus badge: the reduced-output mode is never invisible.
             "git_branch": "",
             "goal_active": False,
             "goal_turns_used": 0,
@@ -413,6 +467,14 @@ class CLIStatusBarMixin:
         title = pending
         db = getattr(self, "_session_db", None)
         if not pending and db is not None and session_id:
+            if getattr(db, "_reader", True) is None:
+                # The read-only reader is not open yet: opening it imports the persistence layer and
+                # costs a few hundred ms. The first frame must not wait for it, so open it off the
+                # render path and repaint when the title is known.
+                self._status_bar_title_session_id = session_id
+                self._status_bar_title_checked_at = now
+                self._warm_status_bar_title(db)
+                return str(getattr(self, "_status_bar_title_cache", "") or "")
             try:
                 title = str(db.get_session_title(self._title_session_id()) or "").strip()
             except Exception:
@@ -421,6 +483,35 @@ class CLIStatusBarMixin:
         self._status_bar_title_cache = title
         self._status_bar_title_checked_at = now
         return title
+
+    def _warm_status_bar_title(self, db: Any) -> None:
+        """Open the session reader on a worker thread, then expire the title cache and repaint."""
+        if getattr(self, "_status_bar_title_warming", False):
+            return
+        self._status_bar_title_warming = True
+
+        def _run() -> None:
+            try:
+                # Both lookups open the reader; the title itself is re-read on repaint.
+                db.get_session_title(self._title_session_id())
+            except Exception:  # health: allow BLE001 -- best-effort warm-up; the render path reads the title itself
+                logger.debug("status bar title warm-up failed", exc_info=True)
+            finally:
+                self._status_bar_title_warming = False
+                # Reader open: expire the cache so the next render reads the title. No state.db yet
+                # (the gateway creates it on its first start): keep the 1.5 s polling interval.
+                opened = getattr(db, "_reader", None) is not None
+                self._status_bar_title_checked_at = 0.0 if opened else time.monotonic()
+                app = getattr(self, "_app", None)
+                if opened and app is not None:
+                    try:
+                        app.invalidate()
+                    except Exception:  # health: allow BLE001 -- a repaint request must never break the worker
+                        logger.debug("status bar repaint request failed", exc_info=True)
+
+        from agent.memory_provider import spawn_context_thread
+
+        spawn_context_thread(_run, name="status-bar-title-warm").start()
 
     @staticmethod
     def _status_bar_display_width(text: str) -> int:
@@ -996,7 +1087,7 @@ class CLIStatusBarMixin:
         """Visible status-bar fields from ``display.status_bar.fields`` (module-level
         ``CLI_CONFIG``; no per-render YAML parse). ``None`` = not customized, show everything.
 
-        Fields: model, context_detail, context_pct, cache_hit, latency, tps, compressions,
+        Fields: model, context_detail, context_pct, cache_hit, cache_state, latency, tps, compressions,
         bg_tasks, bg_processes, bg_subagents, goal, git_branch (opt-in only), duration,
         prompt_elapsed, idle_since, focus, yolo, stash, battery, title, total_tokens
         (opt-in only). Order is fixed; the config controls visibility only.
@@ -1072,9 +1163,8 @@ class CLIStatusBarMixin:
                     ])
                 else:
                     segs.append([(bar_style, percent_label)])
-            cache = self._cache_hit_rate(snapshot, precision=1 if wide else 0)
-            if cache:
-                add("cache_hit", self._cache_hit_rate_style(cache[0]), cache[1])
+            for name, style, text in self._cache_segments(snapshot, precision=1 if wide else 0):
+                add(name, style, text)
             if wide:
                 for name, key, glyph in (
                     ("latency", "avg_latency_label", "◷"), ("tps", "avg_velocity_label", "↑")):
